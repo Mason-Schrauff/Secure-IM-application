@@ -13,13 +13,15 @@ from cryptography.hazmat.primitives.asymmetric import dh
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from cryptography.hazmat.primitives.asymmetric import padding
 from cryptography.exceptions import InvalidSignature
+from securechannel import SecureChannel
 
 peer = None     # socket of current chat peer
 activeSession = None   # sessionID with the current chat peer
+activeChannel = None   # SecureChannel with the current chat peer
 peerLock = threading.Lock()
 
 serverConn = None                 # socket to server
-serverLock = threading.Lock()  
+serverChan = None                 # SecureChannel with the server (has its own send lock)
 
 replyQueue = queue.Queue()        # Server replies for the main thread
 
@@ -39,16 +41,15 @@ E39E772C 180E8603 9B2783A2 EC07A28F B5C55DF0 6F4C52C9 DE2BCBF6 95581718
 """.replace("\n", "").replace(" ", ""), 16)
 G = 2
 
+params = dh.DHParameterNumbers(P, G).parameters()
 
-def sendToServer(text):
-    with serverLock:
-        serverConn.sendall(text.encode() + b"\n")
+userPrivKey = None
 
 
 def releaseChat(sessionID):
     # tell the server this chat is over so both users stop being marked busy.
     try:
-        sendToServer(f"/endchat {sessionID}")
+        serverChan.send(serverConn, f"/endchat {sessionID}".encode())
     except OSError:
         pass
 
@@ -60,23 +61,83 @@ def closeSocket(sock):
         pass
     sock.close()
 
+
+def recvLine(sock, limit=8192):
+    # read one newline-terminated message without reading past it
+    # prevents chat messages that follow the handshake
+    data = b""
+    while len(data) < limit:
+        ch = sock.recv(1)
+        if not ch:
+            break
+        if ch == b"\n":
+            return data
+        data += ch
+    raise ValueError("incomplete handshake message")
+
+
+def signedJson(body):
+    return json.dumps(body, sort_keys=True, separators=(",", ":")).encode()
+
+
+def buildHello(clientName, sessionID, myPrivDH):
+    # (name, session, DH public key) signed with long-term RSA key.
+    pubDHBytes = myPrivDH.public_key().public_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PublicFormat.SubjectPublicKeyInfo,
+    )
+    body = {"name": clientName, "session": sessionID, "pubDH": b64(pubDHBytes)}
+    signature = signMsg(signedJson(body), userPrivKey)
+    return json.dumps({**body, "signature": b64(signature)}).encode() + b"\n"
+
+
+def verifyHello(hello, expectedName, expectedSession):
+    # check if message is from the intended user for this session
+    if hello["name"] != expectedName or hello["session"] != expectedSession:
+        raise ValueError("unexpected peer or session")
+    body = {
+        "name": hello["name"], 
+        "session": hello["session"], 
+        "pubDH": hello["pubDH"]
+    }
+    if not sigCheck(base64.b64decode(hello["signature"]), signedJson(body), loadPublicKey(expectedName)):
+        raise ValueError("invalid signature")
+    return serialization.load_pem_public_key(base64.b64decode(hello["pubDH"]))
+
+
+def makeChannel(myPrivDH, peerPubDH, sessionID, isInitiator, selfName, peerName):
+    # the DH secret goes into a SecureChannel, tied to this session ID and these two users
+    sharedDH = myPrivDH.exchange(peerPubDH)
+    return SecureChannel(sharedDH, sessionID.encode(), sessionID, isInitiator, selfName, peerName)
+
+
 def serverListener(reader):
     # reads everything the server sends. session notices are handled here
     # anything else is a reply to a command and goes to main thread
     try:
         while True:
-            line = reader.readline()
-            if not line:
-                break
             try:
-                msg = json.loads(line)
+                msgType, data = serverChan.recv(reader)
+            except ValueError as e:
+                # forged, modified or replayed frame: discard it and keep the connection
+                print(f"[client] Rejected a message claiming to be from the server: {e}")
+                continue
+            if serverChan.lastGap:
+                print(f"[client] Warning: {serverChan.lastGap} message(s) from the server were lost")
+            try:
+                msg = json.loads(data)
             except ValueError:
+                continue
+            if not isinstance(msg, dict):
                 continue
  
             if msg.get("type") == "session":
-                with sessionCond:
-                    pendingSessions[msg["session"]] = msg["peer"]
-                    sessionCond.notify_all()
+                try:
+                    with sessionCond:
+                        pendingSessions[msg["session"]] = msg["peer"]
+                        sessionCond.notify_all()
+                except KeyError:
+                    continue
             else:
                 replyQueue.put(msg)
     except OSError:
@@ -84,16 +145,22 @@ def serverListener(reader):
     finally:
         replyQueue.put(None)
 
-def peerChat(peerSocket, peerName, sessionID):
-    global peer, activeSession
- 
+
+def peerChat(peerSocket, peerName, sessionID, chan):
+    global peer, activeSession, activeChannel
+
+    reader = peerSocket.makefile("rb")
     try:
         while True:
-            peerMsg = peerSocket.recv(1024).decode()
-            if not peerMsg:
-                break
- 
-            print(f"[{peerName}] {peerMsg}")
+            try:
+                msgType, data = chan.recv(reader)
+            except ValueError as e:
+                # forged, modified or replayed frame: discard it, the chat continues
+                print(f"[client] Rejected a message claiming to be from {peerName}: {e}")
+                continue
+            if chan.lastGap:
+                print(f"[client] Warning: {chan.lastGap} message(s) from {peerName} were lost")
+            print(f"[{peerName}] {data.decode(errors='replace')}")
     except OSError:
         pass
     finally:
@@ -102,14 +169,16 @@ def peerChat(peerSocket, peerName, sessionID):
             if wasActive:
                 peer = None
                 activeSession = None
+                activeChannel = None
         closeSocket(peerSocket)
+        reader.close()
         print(f"[client] Chat with {peerName} has ended")
         if wasActive:
             releaseChat(sessionID)
 
 
-def acceptPeer(chatSocket):
-    global peer, activeSession
+def acceptPeer(chatSocket, clientName):
+    global peer, activeSession, activeChannel
     while True:
         try:
             peerSocket, address = chatSocket.accept()
@@ -117,69 +186,85 @@ def acceptPeer(chatSocket):
             break
 
         try:
-            incommingChat = json.loads(peerSocket.recv(1024).decode())
-            peerName = incommingChat["name"]
-            sessionID = incommingChat["session"]
-        except OSError:
-            peerSocket.close()
-            continue
+            peerSocket.settimeout(5)   # prevent silent connection from stalling accept loop
 
-        # accept only if the server told us about this session and caller
-        with sessionCond:
-            known = sessionCond.wait_for(lambda: pendingSessions.get(sessionID) == peerName, timeout=5)
-            if known:
-                del pendingSessions[sessionID]
- 
-        if not known:
+            hello = json.loads(recvLine(peerSocket))
+            peerName = hello["name"]
+            sessionID = hello["session"]
+
+            # accept only if the server told us about this session and caller
+            with sessionCond:
+                known = sessionCond.wait_for(lambda: pendingSessions.get(sessionID) == peerName, timeout=5)
+                if known:
+                    del pendingSessions[sessionID]
+            if not known:
+                raise ValueError("unknown session")
+
+            # verify the caller signature then do DH exchange
+            peerPubDH = verifyHello(hello, peerName, sessionID)
+            myPrivDH = params.generate_private_key()
+            chan = makeChannel(myPrivDH, peerPubDH, sessionID, False, clientName, peerName)
+            reply = buildHello(clientName, sessionID, myPrivDH)
+
+            # protects an active chat from an unexpected direct connection.
+            with peerLock:
+                if peer is not None:
+                    raise ValueError("already in a chat")
+                peer = peerSocket
+                activeSession = sessionID
+                activeChannel = chan
+
             try:
-                peerSocket.sendall("REJECT".encode())
+                peerSocket.sendall(reply)
             except OSError:
-                pass
+                with peerLock:
+                    if peer is peerSocket:
+                        peer = None
+                        activeSession = None
+                        activeChannel = None
+                raise
+
+            peerSocket.settimeout(None)
+        except (OSError, ValueError, KeyError, TypeError):
             peerSocket.close()
             continue
-
-        # protects an active chat from an unexpected direct connection.
-        with peerLock:
-            if peer is not None:
-                peerSocket.close()
-                continue
-            peer = peerSocket
-            activeSession = sessionID
-
-        peerSocket.sendall("ACCEPT".encode())
 
         print(f"[client] Chat started with {peerName} (session {sessionID}), type /endchat to terminate session")
-        thread = threading.Thread(target=peerChat, args=(peerSocket, peerName, sessionID), daemon=True)
+        thread = threading.Thread(target=peerChat, args=(peerSocket, peerName, sessionID, chan), daemon=True)
         thread.start()
 
 
 def peerConnection(peerIP, peerPort, clientName, peerName, sessionID):
-    global peer, activeSession
+    global peer, activeSession, activeChannel
 
     peerSocket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    peerSocket.settimeout(5)
+
+    myPrivDH = params.generate_private_key()
 
     try:
         peerSocket.connect((peerIP, peerPort))
-        peerSocket.sendall(json.dumps({"name": clientName, "session": sessionID}).encode())
-        request = peerSocket.recv(1024).decode()
-    except OSError:
-        print("[client] Peer connection request error")
-        peerSocket.close()
-        releaseChat(sessionID)   # server already marked us busy, undo it
-        return
+        peerSocket.sendall(buildHello(clientName, sessionID, myPrivDH))
 
-    if request != "ACCEPT":
-        print(f"[client] {peerName} did not accept the chat request")
+        # reply must come from the intended peer for this session and be correctly signed
+        reply = json.loads(recvLine(peerSocket))
+        peerPubDH = verifyHello(reply, peerName, sessionID)
+        chan = makeChannel(myPrivDH, peerPubDH, sessionID, True, clientName, peerName)
+
+        peerSocket.settimeout(None)
+    except (OSError, ValueError, KeyError, TypeError):
+        print(f"[client] Couldn't establish secure chat with {peerName}")
         peerSocket.close()
-        releaseChat(sessionID)
+        releaseChat(sessionID)   # server already marked client busy so undo it
         return
 
     with peerLock:
         peer = peerSocket
         activeSession = sessionID
+        activeChannel = chan
 
     print(f"[client] Chat started with {peerName} (session {sessionID}), type /endchat to terminate session.")
-    thread = threading.Thread(target=peerChat, args=(peerSocket, peerName, sessionID), daemon=True)
+    thread = threading.Thread(target=peerChat, args=(peerSocket, peerName, sessionID, chan), daemon=True)
     thread.start()
 
 
@@ -214,8 +299,28 @@ def b64(b: bytes) -> str:
     return base64.b64encode(b).decode()
 
 
+def sigCheck(clientSigBytes, verifySig, clientPubKey):
+    try:
+        clientPubKey.verify(
+            clientSigBytes,
+            verifySig,
+            padding.PSS(
+                mgf=padding.MGF1(hashes.SHA256()),
+                salt_length=padding.PSS.MAX_LENGTH
+            ),
+            hashes.SHA256()
+        )
+
+        print("Signature is valid.")
+        return True
+
+    except InvalidSignature:
+        print("Signature is invalid.")
+        return False
+
+
 def client():
-    global serverConn, P, G
+    global serverConn, serverChan, P, G, params, userPrivKey, name
 
     host = '127.0.0.1'
     serverport = 5001
@@ -226,8 +331,6 @@ def client():
     # load public and private key of user
     userPrivKey = loadPrivateKey(name)
 
-    params = dh.DHParameterNumbers(P, G).parameters()
-
     clientSocket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     clientSocket.connect((host, serverport)) #connect to server
     serverConn = clientSocket
@@ -236,7 +339,7 @@ def client():
     chatSocket.bind((host, clientport)) #socket for client-to-client communication
     chatSocket.listen(1)
     chatPort = chatSocket.getsockname()[1] # port number for client-to-client communication
-    thread = threading.Thread(target=acceptPeer, args=(chatSocket,), daemon=True)
+    thread = threading.Thread(target=acceptPeer, args=(chatSocket, name), daemon=True)
     thread.start()
 
     dhForServer = params.generate_private_key()
@@ -280,14 +383,18 @@ def client():
 
     sharedDH = dhForServer.exchange(pubDH)
 
-    derivedSharedDH = HKDF(
-        algorithm=hashes.SHA256(),
-        length=32,
-        salt=None,
-        info=b'handshake data',
-    ).derive(sharedDH)
+    # everything from here on goes through the secure channel
+    serverChan = SecureChannel(sharedDH, str(serverChallenge).encode(), f"server-{serverChallenge}", True, name, "server")
 
-    servMSG = json.loads(reader.readline())
+    # the first message from the server proves it derived the same keys
+    try:
+        msgType, data = serverChan.recv(reader)
+        servMSG = json.loads(data)
+    except (OSError, ValueError):
+        print("[client] Secure connection to the server could not be established.")
+        clientSocket.close()
+        chatSocket.close()
+        return
 
     print('[server] ' + servMSG["text"])
 
@@ -305,8 +412,9 @@ def client():
         with peerLock:
             p = peer
             pName = activeSession
+            pChan = activeChannel
 
-        #  in a chat, nothing reaches the server except the end of chat notice 
+        #  in a chat, nothing reaches the server except the end of chat notice
         if p:
             if command == '/quit':
                 closeSocket(p)
@@ -320,7 +428,7 @@ def client():
                 print("[client] Only /endchat is available during a chat.")
             else:
                 try:
-                    p.sendall(message.encode())
+                    pChan.send(p, message.encode())
                 except OSError:
                     print("[client] Peer connection error.")
             continue
@@ -343,16 +451,16 @@ def client():
                 continue
 
         try:
-            sendToServer(message)
+            serverChan.send(serverConn, message.encode())
         except OSError:
             print("[client] Lost connection to the server.")
             break
- 
+
         serverMsg = replyQueue.get()
         if serverMsg is None:
             print("[client] Lost connection to the server.")
             break
- 
+
         if serverMsg.get("type") == "chat_approved":
             peerConnection(serverMsg["ip"], serverMsg["port"], name, serverMsg["peer"], serverMsg["session"])
         else:

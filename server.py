@@ -12,7 +12,7 @@ from cryptography.hazmat.primitives.asymmetric import dh
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric import padding
-
+from securechannel import SecureChannel
 
 onlineClients = []
 clientLock = threading.Lock()
@@ -29,12 +29,12 @@ E39E772C 180E8603 9B2783A2 EC07A28F B5C55DF0 6F4C52C9 DE2BCBF6 95581718
 """.replace("\n", "").replace(" ", ""), 16)
 G = 2
 
+
 def sendMsg(info, obj):
-    # server to client messages are one JSON object per line
-    # lock is needed as another client's thread may push a message to this client
-    data = json.dumps(obj).encode() + b"\n"
-    with info["sendLock"]:
-        info["sock"].sendall(data)
+    # server to client messages are JSON objects protected by that client's secure channel
+    # the channel locks internally, as another client's thread may push a message to this client
+    info["chan"].send(info["sock"], json.dumps(obj).encode())
+
 
 def handelClient(clientSocket, address):
     global P, G, onlineClients
@@ -43,7 +43,7 @@ def handelClient(clientSocket, address):
     dhForClient = params.generate_private_key()
 
     # send client nonce challenge
-    nonce = random.randint(0, 10000)
+    nonce = random.getrandbits(128)
 
     clientSocket.sendall(str(nonce).encode())
 
@@ -52,24 +52,35 @@ def handelClient(clientSocket, address):
     clientSocket.settimeout(10)
     rfile = clientSocket.makefile("rb")
 
-    handShake1 = json.loads(rfile.readline())
+    try:
+        handShake1 = json.loads(rfile.readline())
     
-    clientName = handShake1["sender"]
-    listenPort = handShake1["port"]
-    clientDHKeyBytes = base64.b64decode(handShake1["pubDH"])
-    serverChallenge = handShake1["challenge"]
-    clientSigBytes = base64.b64decode(handShake1["signature"])
+        clientName = handShake1["sender"]
+        listenPort = handShake1["port"]
+        clientDHKeyBytes = base64.b64decode(handShake1["pubDH"])
+        serverChallenge = handShake1["challenge"]
+        clientSigBytes = base64.b64decode(handShake1["signature"])
 
-    verifySig = {
-        "sender": clientName,
-        "port": listenPort,
-        "pubDH": base64.b64encode(clientDHKeyBytes).decode(),
-        "challenge": serverChallenge,
-    }
+        if serverChallenge != nonce:
+            print("Challenge mismatch.")
+            clientSocket.close()
+            return
 
-    clientPubKey = loadPublicKey(clientName)
+        verifySig = {
+            "sender": clientName,
+            "port": listenPort,
+            "pubDH": base64.b64encode(clientDHKeyBytes).decode(),
+            "challenge": serverChallenge,
+        }
 
-    if(sigCheck(clientSigBytes, json.dumps(verifySig, sort_keys=True, separators=(",", ":")).encode(), clientPubKey) == False):
+        clientPubKey = loadPublicKey(clientName)
+
+        if(sigCheck(clientSigBytes, json.dumps(verifySig, sort_keys=True, separators=(",", ":")).encode(), clientPubKey) == False):
+            clientSocket.close()
+            return
+    except (OSError, ValueError, KeyError, TypeError):
+        # malformed handshake, unknown user, bad base64
+        print("Invalid handshake, closing connection.")
         clientSocket.close()
         return
 
@@ -88,31 +99,30 @@ def handelClient(clientSocket, address):
 
     sharedDH = dhForClient.exchange(pubDH)
 
-    derivedSharedDH = HKDF(
-        algorithm=hashes.SHA256(),
-        length=32,
-        salt=None,
-        info=b'handshake data',
-    ).derive(sharedDH)
+    # everything from here on goes through the secure channel
+    chan = SecureChannel(sharedDH, str(nonce).encode(), f"server-{nonce}", False, "server", clientName)
 
     clientInfo = {"name": clientName, "addr": (address[0], int(listenPort)), "partner": None,
-                  "session": None, "sock": clientSocket, "sendLock": threading.Lock()}
+                  "session": None, "sock": clientSocket, "chan": chan}
 
     with clientLock:
         onlineClients.append(clientInfo)
 
-    welcome = "welcome to the server " + clientName + "\nType /list to see all online users. \nType /chat username to request a chat with another user."
-    sendMsg(clientInfo, {"type": "reply", "text": welcome})
-    
     try:
+        welcome = "welcome to the server " + clientName + "\nType /list to see all online users. \nType /chat username to request a chat with another user."
+        sendMsg(clientInfo, {"type": "reply", "text": welcome})
+
         while True:
-            text = rfile.readline()
-
-            if not text:
-                print(clientName + " disconnected")
-                break
-
-            clientMessage = text.decode().strip()
+            try:
+                msgType, data = chan.recv(rfile)
+            except ValueError as e:
+                # forged, modified or replayed frame: discard it and keep the connection
+                print(f"[server] rejected a frame claiming to be from {clientName}: {e}")
+                continue
+            if chan.lastGap:
+                print(f"[server] warning: {chan.lastGap} message(s) from {clientName} were lost")
+ 
+            clientMessage = data.decode(errors="replace").strip()
             parts = clientMessage.split()
             command = parts[0].lower() if parts else ""
 
@@ -124,9 +134,9 @@ def handelClient(clientSocket, address):
                         partner["session"] = None
                         clientInfo["partner"] = None
                         clientInfo["session"] = None
-                        print(f"[server] chat ended: {clientName} / {parts[1]}")
+                        print(f"[server] chat ended: {clientName} / {partner['name']} (session {parts[1]})")
                     else:
-                        print(f"[server] ignored '{clientMessage}' from {clientName} (partner: {partner['name'] if partner else None})")
+                        print(f"[server] ignored '{clientMessage}' from {clientName}")
                 continue
  
             # busy users can't use the other commands
@@ -174,7 +184,7 @@ def handelClient(clientSocket, address):
  
                 if approved is not None:
                     try:
-                        # the requester gets the session ID first before caller's direct connection
+                        # the requested peer gets the session ID first before caller's direct connection
                         sendMsg(approved, {"type": "session", "peer": clientName, "session": sessionID})
                     except OSError:
                         with clientLock:
@@ -210,11 +220,13 @@ def handelClient(clientSocket, address):
                 clientInfo["session"] = None
         clientSocket.close()
 
+
 def loadPublicKey(name: str):
     file = f"keys/{name.lower()}_public.pem"
     with open(file, "rb") as keyFile:
         pubKey = serialization.load_pem_public_key(keyFile.read())
     return pubKey
+
 
 def sigCheck(clientSigBytes, verifySig, clientPubKey):
     try:
@@ -234,6 +246,7 @@ def sigCheck(clientSigBytes, verifySig, clientPubKey):
     except InvalidSignature:
         print("Signature is invalid.")
         return False
+
 
 def server():
     host = '127.0.0.1'

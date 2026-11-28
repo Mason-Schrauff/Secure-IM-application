@@ -75,7 +75,7 @@ class SecureChannel:
             counter += 1
         return bytes(a ^ b for a, b in zip(data, out))
 
-    def send(self, sock, plaintext, msgType=0):
+    def send(self, sock, plaintext, msgType):
         with self.sendLock:
             seq = self.sendSeq
             self.sendSeq += 1

@@ -28,6 +28,8 @@ replyQueue = queue.Queue()        # Server replies for the main thread
 pendingSessions = {} # session IDs server told us about for chats we were asked to join
 sessionCond = threading.Condition()
 
+clientName = None
+
 # publicly agreed upon diffie hellman values
 P = int("""
 FFFFFFFF FFFFFFFF C90FDAA2 2168C234 C4C6628B 80DC1CD1 29024E08 8A67CC74
@@ -49,7 +51,7 @@ userPrivKey = None
 def releaseChat(sessionID):
     # tell the server this chat is over so both users stop being marked busy.
     try:
-        serverChan.send(serverConn, f"/endchat {sessionID}".encode())
+        serverChan.send(serverConn, f"/endchat {sessionID}".encode(), "command")
     except OSError:
         pass
 
@@ -80,7 +82,7 @@ def signedJson(body):
     return json.dumps(body, sort_keys=True, separators=(",", ":")).encode()
 
 
-def buildHello(clientName, sessionID, myPrivDH):
+def buildHello(sessionID, myPrivDH):
     # (name, session, DH public key) signed with long-term RSA key.
     pubDHBytes = myPrivDH.public_key().public_bytes(
         encoding=serialization.Encoding.PEM,
@@ -131,7 +133,7 @@ def serverListener(reader):
             if not isinstance(msg, dict):
                 continue
  
-            if msg.get("type") == "session":
+            if msgType == "session": # session
                 try:
                     with sessionCond:
                         pendingSessions[msg["session"]] = msg["peer"]
@@ -139,7 +141,7 @@ def serverListener(reader):
                 except KeyError:
                     continue
             else:
-                replyQueue.put(msg)
+                replyQueue.put((msgType, msg))
     except OSError:
         pass
     finally:
@@ -177,7 +179,7 @@ def peerChat(peerSocket, peerName, sessionID, chan):
             releaseChat(sessionID)
 
 
-def acceptPeer(chatSocket, clientName):
+def acceptPeer(chatSocket):
     global peer, activeSession, activeChannel
     while True:
         try:
@@ -204,7 +206,7 @@ def acceptPeer(chatSocket, clientName):
             peerPubDH = verifyHello(hello, peerName, sessionID)
             myPrivDH = params.generate_private_key()
             chan = makeChannel(myPrivDH, peerPubDH, sessionID, False, clientName, peerName)
-            reply = buildHello(clientName, sessionID, myPrivDH)
+            reply = buildHello(sessionID, myPrivDH)
 
             # protects an active chat from an unexpected direct connection.
             with peerLock:
@@ -234,7 +236,7 @@ def acceptPeer(chatSocket, clientName):
         thread.start()
 
 
-def peerConnection(peerIP, peerPort, clientName, peerName, sessionID):
+def peerConnection(peerIP, peerPort, peerName, sessionID):
     global peer, activeSession, activeChannel
 
     peerSocket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -244,7 +246,7 @@ def peerConnection(peerIP, peerPort, clientName, peerName, sessionID):
 
     try:
         peerSocket.connect((peerIP, peerPort))
-        peerSocket.sendall(buildHello(clientName, sessionID, myPrivDH))
+        peerSocket.sendall(buildHello(sessionID, myPrivDH))
 
         # reply must come from the intended peer for this session and be correctly signed
         reply = json.loads(recvLine(peerSocket))
@@ -320,16 +322,16 @@ def sigCheck(clientSigBytes, verifySig, clientPubKey):
 
 
 def client():
-    global serverConn, serverChan, P, G, params, userPrivKey, name
+    global serverConn, serverChan, P, G, params, userPrivKey, clientName
 
     host = '127.0.0.1'
     serverport = 5001
     clientport = 0
 
-    name = input("[client] Please enter your name. Use /quit to exit the client: ").strip()
+    clientName = input("[client] Please enter your name. Use /quit to exit the client: ").strip()
 
     # load public and private key of user
-    userPrivKey = loadPrivateKey(name)
+    userPrivKey = loadPrivateKey(clientName)
 
     clientSocket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     clientSocket.connect((host, serverport)) #connect to server
@@ -339,7 +341,7 @@ def client():
     chatSocket.bind((host, clientport)) #socket for client-to-client communication
     chatSocket.listen(1)
     chatPort = chatSocket.getsockname()[1] # port number for client-to-client communication
-    thread = threading.Thread(target=acceptPeer, args=(chatSocket, name), daemon=True)
+    thread = threading.Thread(target=acceptPeer, args=(chatSocket,), daemon=True)
     thread.start()
 
     dhForServer = params.generate_private_key()
@@ -355,7 +357,7 @@ def client():
     )
 
     message = {
-        "sender": name,
+        "sender": clientName,
         "port": chatPort,
         "pubDH": b64(pubDHBytes),
         "challenge": serverChallenge,
@@ -364,7 +366,7 @@ def client():
     signedMessage = signMsg(json.dumps(message, sort_keys=True, separators=(",", ":")).encode(), userPrivKey)
 
     handShake = {
-        "sender": name,
+        "sender": clientName,
         "port": chatPort,
         "pubDH": b64(pubDHBytes),
         "challenge": serverChallenge,
@@ -384,7 +386,7 @@ def client():
     sharedDH = dhForServer.exchange(pubDH)
 
     # everything from here on goes through the secure channel
-    serverChan = SecureChannel(sharedDH, str(serverChallenge).encode(), f"server-{serverChallenge}", True, name, "server")
+    serverChan = SecureChannel(sharedDH, str(serverChallenge).encode(), f"server-{serverChallenge}", True, clientName, "server")
 
     # the first message from the server proves it derived the same keys
     try:
@@ -428,7 +430,7 @@ def client():
                 print("[client] Only /endchat is available during a chat.")
             else:
                 try:
-                    pChan.send(p, message.encode())
+                    pChan.send(p, message.encode(), "chat")
                 except OSError:
                     print("[client] Peer connection error.")
             continue
@@ -446,23 +448,24 @@ def client():
             if len(chatRequest) < 2:
                 print("[client] Wrong command format. Type /chat username.")
                 continue
-            if chatRequest[1] == name:
+            if chatRequest[1] == clientName:
                 print("[client] Can't initiate chat with yourself.")
                 continue
 
         try:
-            serverChan.send(serverConn, message.encode())
+            serverChan.send(serverConn, message.encode(), "command")
         except OSError:
             print("[client] Lost connection to the server.")
             break
 
-        serverMsg = replyQueue.get()
-        if serverMsg is None:
+        item = replyQueue.get()
+        if item is None:
             print("[client] Lost connection to the server.")
             break
-
-        if serverMsg.get("type") == "chat_approved":
-            peerConnection(serverMsg["ip"], serverMsg["port"], name, serverMsg["peer"], serverMsg["session"])
+ 
+        msgType, serverMsg = item
+        if msgType == "chat_approved":
+            peerConnection(serverMsg["ip"], serverMsg["port"], serverMsg["peer"], serverMsg["session"])
         else:
             print('[server] ' + serverMsg.get("text", ""))
 

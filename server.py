@@ -30,10 +30,10 @@ E39E772C 180E8603 9B2783A2 EC07A28F B5C55DF0 6F4C52C9 DE2BCBF6 95581718
 G = 2
 
 
-def sendMsg(info, obj):
+def sendMsg(info, obj, msgType):
     # server to client messages are JSON objects protected by that client's secure channel
     # the channel locks internally, as another client's thread may push a message to this client
-    info["chan"].send(info["sock"], json.dumps(obj).encode())
+    info["chan"].send(info["sock"], json.dumps(obj).encode(), msgType)
 
 
 def handelClient(clientSocket, address):
@@ -110,7 +110,7 @@ def handelClient(clientSocket, address):
 
     try:
         welcome = "welcome to the server " + clientName + "\nType /list to see all online users. \nType /chat username to request a chat with another user."
-        sendMsg(clientInfo, {"type": "reply", "text": welcome})
+        sendMsg(clientInfo, {"text": welcome}, "reply")
 
         while True:
             try:
@@ -143,19 +143,19 @@ def handelClient(clientSocket, address):
             with clientLock:
                 inChat = clientInfo["partner"] is not None
             if inChat and command in ('/list', '/chat'):
-                sendMsg(clientInfo, {"type": "reply", "text": "You are currently in a chat. Use /endchat to leave it first."})
+                sendMsg(clientInfo, {"text": "You are currently in a chat. Use /endchat to leave it first."}, "reply")
                 continue
 
             if command == '/list':
                 with clientLock:
                     userList = ' '.join([c["name"] for c in onlineClients])
 
-                sendMsg(clientInfo, {"type": "reply", "text": userList})
+                sendMsg(clientInfo, {"text": userList}, "reply")
                 continue
 
             if command == '/chat':
                 if len(parts) < 2:
-                    sendMsg(clientInfo, {"type": "reply", "text": "Wrong command format. Use /chat username."})
+                    sendMsg(clientInfo, {"text": "Wrong command format. Use /chat username."}, "reply")
                     continue
  
                 requestedUser = parts[1]
@@ -185,7 +185,7 @@ def handelClient(clientSocket, address):
                 if approved is not None:
                     try:
                         # the requested peer gets the session ID first before caller's direct connection
-                        sendMsg(approved, {"type": "session", "peer": clientName, "session": sessionID})
+                        sendMsg(approved, {"peer": clientName, "session": sessionID}, "session")
                     except OSError:
                         with clientLock:
                             if clientInfo["session"] == sessionID:
@@ -197,15 +197,14 @@ def handelClient(clientSocket, address):
                         error = "Could not reach requested user. Please try again."
                     else:
                         peerIP, peerPort = approved["addr"]
-                        sendMsg(clientInfo, {"type": "chat_approved", "ip": peerIP, "port": peerPort,
-                                             "peer": requestedUser, "session": sessionID})
+                        sendMsg(clientInfo, {"ip": peerIP, "port": peerPort, "peer": requestedUser, "session": sessionID}, "chat_approved")
                         print(f"[server] chat approved: {clientName} / {requestedUser} (session {sessionID})")
  
                 if error is not None:
-                    sendMsg(clientInfo, {"type": "reply", "text": error})
+                    sendMsg(clientInfo, {"text": error}, "reply")
                 continue
  
-            sendMsg(clientInfo, {"type": "reply", "text": "Please enter valid commands /list or /chat"})
+            sendMsg(clientInfo, {"text": "Please enter valid commands /list or /chat"}, "reply")
     except OSError:
         print(clientName + " disconnected")
     finally:

@@ -121,7 +121,25 @@ def handelClient(clientSocket, address):
                 continue
             if chan.lastGap:
                 print(f"[server] warning: {chan.lastGap} message(s) from {clientName} were lost")
+
+            if msgType == "migration":
+                # the client moved its listening port
+                try:
+                    newPort = int(data.decode())
+                    if not 1024 <= newPort <= 65535:
+                        raise ValueError
+                except ValueError:
+                    print(f"[server] ignored invalid migration message from {clientName}")
+                    continue
+                with clientLock:
+                    clientInfo["addr"] = (clientInfo["addr"][0], newPort)
+                print(f"[server] {clientName} moved to listening port {newPort}")
+                continue
  
+            if msgType != "command":
+                print(f"[server] ignored unexpected message type '{msgType}' from {clientName}")
+                continue
+
             clientMessage = data.decode(errors="replace").strip()
             parts = clientMessage.split()
             command = parts[0].lower() if parts else ""

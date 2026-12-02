@@ -4,6 +4,9 @@ import base64
 import json
 import struct
 import queue
+import time
+import random
+import collections
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.serialization import load_pem_public_key
@@ -15,10 +18,24 @@ from cryptography.hazmat.primitives.asymmetric import padding
 from cryptography.exceptions import InvalidSignature
 from securechannel import SecureChannel
 
-peer = None     # socket of current chat peer
+ 
+MTD_WINDOW = 5.0                  # seconds over which bad events are counted
+MTD_BAD_LIMIT = 5                 # this many bad events inside the window = abnormal 
+MTD_COOLDOWN = 10.0               # minimum seconds between migrations
+MTD_HANDOVER_TIMEOUT = 5.0        # how long a migration may take before its abandoned
+MTD_PORT_RANGE = (20000, 60000)   # new listening ports are chosen at random
+HANDSHAKE_TIMEOUT = 3.0           # an incoming connection must finish its handshake in this time
+MAX_PENDING_HANDSHAKES = 8        # at most this many incoming handshakes at once
+LISTEN_BACKLOG = 16
+
+peer = None            # socket of current chat peer
 activeSession = None   # sessionID with the current chat peer
 activeChannel = None   # SecureChannel with the current chat peer
+activePeerName = None  # name of the current chat peer
 peerLock = threading.Lock()
+
+listener = None                   # the listening socket peers connect to
+listenerLock = threading.Lock()
 
 serverConn = None                 # socket to server
 serverChan = None                 # SecureChannel with the server (has its own send lock)
@@ -29,6 +46,20 @@ pendingSessions = {} # session IDs server told us about for chats we were asked 
 sessionCond = threading.Condition()
 
 clientName = None
+
+badTimes = collections.deque()    # timestamps of recent bad events at the endpoint
+migrating = False
+lastMigration = time.monotonic() - MTD_COOLDOWN
+badLock = threading.Lock()
+
+pendingServerPort = None          # new port the server hasn't been told yet
+portLock = threading.Lock()
+
+handshakeSlots = threading.BoundedSemaphore(MAX_PENDING_HANDSHAKES)
+
+host = '127.0.0.1'
+serverport = 5001
+clientport = 0
 
 # publicly agreed upon diffie hellman values
 P = int("""
@@ -48,8 +79,191 @@ params = dh.DHParameterNumbers(P, G).parameters()
 userPrivKey = None
 
 
+# moving target defense
+
+def newListener(port=0):
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        s.bind((host, port))
+        s.listen(LISTEN_BACKLOG)
+        s.settimeout(1.0)    # accept() wakes up regularly so acceptPeer notices a replaced listener
+    except OSError:
+        s.close()
+        raise
+    return s
+
+
+def newRandomListener():
+    # the successor endpoint is a random port, not "old port + 1" or whatever the OS hands out next
+    for _ in range(50):
+        try:
+            return newListener(random.randint(*MTD_PORT_RANGE))
+        except OSError:
+            continue
+    raise OSError("no free port")
+
+
+def swapListener(fresh):
+    global listener
+    with listenerLock:
+        old, listener = listener, fresh
+    if old is not None:
+        closeSocket(old)     # the old endpoint stops answering
+
+
+def flushServerPort():
+    # while in a chat the server stays unaware of new port. sent when the chat ends or when idle
+    global pendingServerPort
+    with portLock:
+        port, pendingServerPort = pendingServerPort, None
+    if port is not None:
+        serverChan.send(serverConn, str(port).encode(), "migration")
+
+
+def recordBad(reason):
+    # every bad event at the endpoint lands here
+    global migrating
+    now = time.monotonic()
+    with badLock:
+        badTimes.append(now)
+        while badTimes and now - badTimes[0] > MTD_WINDOW:
+            badTimes.popleft()
+        trigger = (len(badTimes) >= MTD_BAD_LIMIT and not migrating and now - lastMigration >= MTD_COOLDOWN)
+        if trigger:
+            migrating = True
+            count = len(badTimes)
+            badTimes.clear()
+    if trigger:
+        print(f"[client] Abnormal activity at this endpoint ({count} bad events within {MTD_WINDOW:g}s, last: {reason}), migrating")
+        threading.Thread(target=migrate, daemon=True).start()
+
+
+def adoptConnection(expectedOld, newSock, newReader, peerName, sessionID, chan):
+    # switch the chat over to newSock, but only if the chat we meant to move is still the active one
+    global peer
+    with peerLock:
+        stillActive = peer is expectedOld
+        if stillActive:
+            peer = newSock
+    if not stillActive:
+        newReader.close()
+        closeSocket(newSock)
+        return False
+    threading.Thread(target=peerChat, args=(newSock, peerName, sessionID, chan, newReader), daemon=True).start()
+    closeSocket(expectedOld)     # the old connection no longer carries the conversation
+    return True
+
+
+def handOver(fresh, oldSock, chan, sessionID, peerName, port):
+    # announce the new endpoint over the protected chat connection,
+    # wait for peer to msg it and prove that it is the same session
+    try:
+        chan.send(oldSock, str(port).encode(), "migration")
+    except OSError:
+        return False
+
+    deadline = time.monotonic() + MTD_HANDOVER_TIMEOUT
+    newSock = newReader = None
+    while newSock is None and time.monotonic() < deadline:
+        try:
+            cand, _ = fresh.accept()
+        except socket.timeout:
+            continue
+        except OSError:
+            return False
+        cand.settimeout(max(0.5, deadline - time.monotonic()))
+        reader = cand.makefile("rb")
+        try:
+            msgType, _ = chan.recv(reader)
+            if msgType != "resume":
+                raise ValueError("unexpected message")
+            chan.send(cand, b"", "resume")
+            cand.settimeout(None)
+            newSock, newReader = cand, reader
+        except (OSError, ValueError):
+            reader.close()
+            cand.close()
+
+    if newSock is None:
+        return False
+    if not adoptConnection(oldSock, newSock, newReader, peerName, sessionID, chan):
+        return False
+    swapListener(fresh)
+    return True
+
+
+def followMigration(oldSock, peerName, sessionID, chan, portData):
+    # peer announced a new endpoint: send msg to it, prove we belong to the session, and move the chat over
+    # On any failure, stay
+    try:
+        port = int(portData.decode())
+        if not 1024 <= port <= 65535:
+            raise ValueError("bad port")
+        ip = oldSock.getpeername()[0]
+    except (ValueError, OSError):
+        return
+
+    newSock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    newSock.settimeout(MTD_HANDOVER_TIMEOUT)
+    reader = None
+    try:
+        newSock.connect((ip, port))
+        chan.send(newSock, b"", "resume")
+        reader = newSock.makefile("rb")
+        msgType, _ = chan.recv(reader)
+        if msgType != "resume":
+            raise ValueError("unexpected message")
+        newSock.settimeout(None)
+    except (OSError, ValueError):
+        print(f"[client] Could not follow {peerName} to its new endpoint")
+        if reader is not None:
+            reader.close()
+        newSock.close()
+        return
+
+    if adoptConnection(oldSock, newSock, reader, peerName, sessionID, chan):
+        print(f"[client] {peerName} moved to a new endpoint, the chat continues")
+
+
+def migrate():
+    global migrating, lastMigration, pendingServerPort
+    try:
+        fresh = newRandomListener()
+        port = fresh.getsockname()[1]
+        with peerLock:
+            p, chan, sessionID, peerName = peer, activeChannel, activeSession, activePeerName
+
+        if p is None:
+            # idle: move the listener and tell server
+            swapListener(fresh)
+            serverChan.send(serverConn, str(port).encode(), "migration")
+            print(f"[client] Now listening for peers on port {port}")
+        elif handOver(fresh, p, chan, sessionID, peerName, port):
+            with portLock:
+                pendingServerPort = port
+            print(f"[client] Chat with {peerName} moved, now listening on port {port}")
+        else:
+            closeSocket(fresh)
+            print("[client] Migration did not complete, staying on the current endpoint")
+    except OSError as e:
+        print(f"[client] Migration failed: {e}")
+    finally:
+        with badLock:
+            migrating = False
+            lastMigration = time.monotonic()
+            badTimes.clear()
+        with peerLock:
+            inChat = peer is not None
+        if not inChat:
+            flushServerPort()
+
+
+# ------------------------------------------------------------------
+
 def releaseChat(sessionID):
-    # tell the server this chat is over so both users stop being marked busy.
+    # tell the server this chat is over so both users stop being marked busy
+    # a migrated port is sent first
+    flushServerPort()
     try:
         serverChan.send(serverConn, f"/endchat {sessionID}".encode(), "command")
     except OSError:
@@ -148,10 +362,11 @@ def serverListener(reader):
         replyQueue.put(None)
 
 
-def peerChat(peerSocket, peerName, sessionID, chan):
-    global peer, activeSession, activeChannel
+def peerChat(peerSocket, peerName, sessionID, chan, reader=None):
+    global peer, activeSession, activeChannel, activePeerName
 
-    reader = peerSocket.makefile("rb")
+    if reader is None:
+        reader = peerSocket.makefile("rb")
     try:
         while True:
             try:
@@ -159,36 +374,64 @@ def peerChat(peerSocket, peerName, sessionID, chan):
             except ValueError as e:
                 # forged, modified or replayed frame: discard it, the chat continues
                 print(f"[client] Rejected a message claiming to be from {peerName}: {e}")
+                recordBad("rejected frame")
                 continue
             if chan.lastGap:
                 print(f"[client] Warning: {chan.lastGap} message(s) from {peerName} were lost")
-            print(f"[{peerName}] {data.decode(errors='replace')}")
+
+            if msgType == "migration":
+                threading.Thread(target=followMigration, args=(peerSocket, peerName, sessionID, chan, data), daemon=True).start()
+            elif msgType == "chat":
+                print(f"[{peerName}] {data.decode(errors='replace')}")
     except OSError:
         pass
     finally:
         with peerLock:
-            wasActive = peer is peerSocket
+            wasActive = peer is peerSocket    # False if the chat moved to another connection
             if wasActive:
                 peer = None
                 activeSession = None
                 activeChannel = None
+                activePeerName = None
         closeSocket(peerSocket)
         reader.close()
-        print(f"[client] Chat with {peerName} has ended")
         if wasActive:
+            print(f"[client] Chat with {peerName} has ended")
             releaseChat(sessionID)
 
 
-def acceptPeer(chatSocket):
-    global peer, activeSession, activeChannel
+def acceptPeer():
     while True:
-        try:
-            peerSocket, address = chatSocket.accept()
-        except OSError:
-            break
+        with listenerLock:
+            sock = listener
+        if sock is None:
+            break                       # client is shutting down
 
         try:
-            peerSocket.settimeout(5)   # prevent silent connection from stalling accept loop
+            peerSocket, address = sock.accept()
+        except socket.timeout:
+            continue
+        except OSError:
+            with listenerLock:
+                replaced = listener is not sock
+            if replaced:
+                continue                # migrated: carry on with the new listener
+            break
+
+        # each connection gets its own thread
+        if not handshakeSlots.acquire(blocking=False):
+            peerSocket.close()
+            recordBad("too many pending connections")
+            continue
+        threading.Thread(target=handleIncoming, args=(peerSocket,), daemon=True).start()
+
+
+def handleIncoming(peerSocket):
+    global peer, activeSession, activeChannel, activePeerName
+
+    try:
+        try:
+            peerSocket.settimeout(HANDSHAKE_TIMEOUT)
 
             hello = json.loads(recvLine(peerSocket))
             peerName = hello["name"]
@@ -196,7 +439,7 @@ def acceptPeer(chatSocket):
 
             # accept only if the server told us about this session and caller
             with sessionCond:
-                known = sessionCond.wait_for(lambda: pendingSessions.get(sessionID) == peerName, timeout=5)
+                known = sessionCond.wait_for(lambda: pendingSessions.get(sessionID) == peerName, timeout=HANDSHAKE_TIMEOUT)
                 if known:
                     del pendingSessions[sessionID]
             if not known:
@@ -215,6 +458,7 @@ def acceptPeer(chatSocket):
                 peer = peerSocket
                 activeSession = sessionID
                 activeChannel = chan
+                activePeerName = peerName
 
             try:
                 peerSocket.sendall(reply)
@@ -224,20 +468,23 @@ def acceptPeer(chatSocket):
                         peer = None
                         activeSession = None
                         activeChannel = None
+                        activePeerName = None
                 raise
 
             peerSocket.settimeout(None)
         except (OSError, ValueError, KeyError, TypeError):
             peerSocket.close()
-            continue
+            recordBad("failed handshake")
+            return
+    finally:
+        handshakeSlots.release()
 
-        print(f"[client] Chat started with {peerName} (session {sessionID}), type /endchat to terminate session")
-        thread = threading.Thread(target=peerChat, args=(peerSocket, peerName, sessionID, chan), daemon=True)
-        thread.start()
+    print(f"[client] Chat started with {peerName} (session {sessionID}), type /endchat to terminate session")
+    threading.Thread(target=peerChat, args=(peerSocket, peerName, sessionID, chan), daemon=True).start()
 
 
 def peerConnection(peerIP, peerPort, peerName, sessionID):
-    global peer, activeSession, activeChannel
+    global peer, activeSession, activeChannel, activePeerName
 
     peerSocket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     peerSocket.settimeout(5)
@@ -264,6 +511,7 @@ def peerConnection(peerIP, peerPort, peerName, sessionID):
         peer = peerSocket
         activeSession = sessionID
         activeChannel = chan
+        activePeerName = peerName
 
     print(f"[client] Chat started with {peerName} (session {sessionID}), type /endchat to terminate session.")
     thread = threading.Thread(target=peerChat, args=(peerSocket, peerName, sessionID, chan), daemon=True)
@@ -322,11 +570,7 @@ def sigCheck(clientSigBytes, verifySig, clientPubKey):
 
 
 def client():
-    global serverConn, serverChan, P, G, params, userPrivKey, clientName
-
-    host = '127.0.0.1'
-    serverport = 5001
-    clientport = 0
+    global serverConn, serverChan, P, G, params, userPrivKey, clientName, listener
 
     clientName = input("[client] Please enter your name. Use /quit to exit the client: ").strip()
 
@@ -337,11 +581,10 @@ def client():
     clientSocket.connect((host, serverport)) #connect to server
     serverConn = clientSocket
 
-    chatSocket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    chatSocket.bind((host, clientport)) #socket for client-to-client communication
-    chatSocket.listen(1)
-    chatPort = chatSocket.getsockname()[1] # port number for client-to-client communication
-    thread = threading.Thread(target=acceptPeer, args=(chatSocket,), daemon=True)
+    listener = newListener(clientport)    # socket for client-to-client communication
+    chatPort = listener.getsockname()[1]  # port number for client-to-client communication
+    print(f"[client] Listening for peers on port {chatPort}")
+    thread = threading.Thread(target=acceptPeer, args=(), daemon=True)
     thread.start()
 
     dhForServer = params.generate_private_key()
@@ -395,7 +638,7 @@ def client():
     except (OSError, ValueError):
         print("[client] Secure connection to the server could not be established.")
         clientSocket.close()
-        chatSocket.close()
+        swapListener(None)
         return
 
     print('[server] ' + servMSG["text"])
@@ -429,9 +672,18 @@ def client():
             elif message.startswith('/'):
                 print("[client] Only /endchat is available during a chat.")
             else:
-                try:
-                    pChan.send(p, message.encode(), "chat")
-                except OSError:
+                for attempt in range(2):
+                    try:
+                        pChan.send(p, message.encode(), "chat")
+                        break
+                    except OSError:
+                        # the chat may have just moved to a new connection: look again
+                        time.sleep(0.3)
+                        with peerLock:
+                            p, pChan = peer, activeChannel
+                        if p is None:
+                            break
+                else:
                     print("[client] Peer connection error.")
             continue
 
@@ -470,7 +722,7 @@ def client():
             print('[server] ' + serverMsg.get("text", ""))
 
     clientSocket.close()
-    chatSocket.close()
+    swapListener(None)
 
 
 if __name__ == '__main__':

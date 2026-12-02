@@ -64,6 +64,7 @@ class SecureChannel:
         self.recvSeq = 0
         self.lastGap = 0                   # messages skipped before the last accepted frame
         self.sendLock = threading.Lock()   # sequence number + send must stay together and in order
+        self.recvLock = threading.Lock()   # two readers (old and new connection) can overlap during a migration
 
     @staticmethod
     def xorStream(key, seq, data):
@@ -125,9 +126,10 @@ class SecureChannel:
 
         # anything below the next expected number was already seen or is stale
         seq = frame["seq"]
-        if not isinstance(seq, int) or isinstance(seq, bool) or seq < self.recvSeq:
-            raise ValueError("replayed or stale message")
-        self.lastGap = seq - self.recvSeq
-        self.recvSeq = seq + 1
+        with self.recvLock:
+            if not isinstance(seq, int) or isinstance(seq, bool) or seq < self.recvSeq:
+                raise ValueError("replayed or stale message")
+            self.lastGap = seq - self.recvSeq
+            self.recvSeq = seq + 1
 
         return frame["type"], self.xorStream(self.recvEnc, seq, ciphertext)

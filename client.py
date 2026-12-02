@@ -222,7 +222,7 @@ def followMigration(oldSock, peerName, sessionID, chan, portData):
         return
 
     if adoptConnection(oldSock, newSock, reader, peerName, sessionID, chan):
-        print(f"[client] {peerName} moved to a new endpoint, the chat continues")
+        print(f"[client] {peerName} moved to a new endpoint")
 
 
 def migrate():
@@ -292,10 +292,6 @@ def recvLine(sock, limit=8192):
     raise ValueError("incomplete handshake message")
 
 
-def signedJson(body):
-    return json.dumps(body, sort_keys=True, separators=(",", ":")).encode()
-
-
 def buildHello(sessionID, myPrivDH):
     # (name, session, DH public key) signed with long-term RSA key.
     pubDHBytes = myPrivDH.public_key().public_bytes(
@@ -303,7 +299,7 @@ def buildHello(sessionID, myPrivDH):
         format=serialization.PublicFormat.SubjectPublicKeyInfo,
     )
     body = {"name": clientName, "session": sessionID, "pubDH": b64(pubDHBytes)}
-    signature = signMsg(signedJson(body), userPrivKey)
+    signature = signMsg(json.dumps(body, sort_keys=True, separators=(",", ":")).encode(), userPrivKey)
     return json.dumps({**body, "signature": b64(signature)}).encode() + b"\n"
 
 
@@ -316,7 +312,7 @@ def verifyHello(hello, expectedName, expectedSession):
         "session": hello["session"], 
         "pubDH": hello["pubDH"]
     }
-    if not sigCheck(base64.b64decode(hello["signature"]), signedJson(body), loadPublicKey(expectedName)):
+    if not sigCheck(base64.b64decode(hello["signature"]), json.dumps(body, sort_keys=True, separators=(",", ":")).encode(), loadPublicKey(expectedName)):
         raise ValueError("invalid signature")
     return serialization.load_pem_public_key(base64.b64decode(hello["pubDH"]))
 

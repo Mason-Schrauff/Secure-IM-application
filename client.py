@@ -2,22 +2,17 @@ import socket
 import threading
 import base64
 import json
-import struct
 import queue
 import time
 import random
 import collections
-from cryptography.hazmat.primitives.asymmetric import rsa
+import os
 from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.serialization import load_pem_public_key
-from cryptography.hazmat.primitives.serialization import load_pem_private_key
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import dh
-from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from cryptography.hazmat.primitives.asymmetric import padding
 from cryptography.exceptions import InvalidSignature
 from securechannel import SecureChannel
-
  
 MTD_WINDOW = 5.0                  # seconds over which bad events are counted
 MTD_BAD_LIMIT = 5                 # this many bad events inside the window = abnormal 
@@ -58,8 +53,10 @@ portLock = threading.Lock()
 handshakeSlots = threading.BoundedSemaphore(MAX_PENDING_HANDSHAKES)
 
 host = '127.0.0.1'
-serverport = 5001
-clientport = 0
+serverport = int(os.environ.get("IM_SERVER_PORT", 5001))
+clientport = int(os.environ.get("IM_LISTEN_PORT", 0))
+advertisePort = int(os.environ.get("IM_ADVERTISE_PORT", 0))   # port registered with the server
+REPLY_TIMEOUT = float(os.environ.get("IM_REPLY_TIMEOUT", 10))  # how long to wait for the server's answer
 
 # publicly agreed upon diffie hellman values
 P = int("""
@@ -80,9 +77,10 @@ userPrivKey = None
 
 
 # moving target defense
-
 def newListener(port=0):
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    if os.name != "nt":
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     try:
         s.bind((host, port))
         s.listen(LISTEN_BACKLOG)
@@ -109,15 +107,6 @@ def swapListener(fresh):
         old, listener = listener, fresh
     if old is not None:
         closeSocket(old)     # the old endpoint stops answering
-
-
-def flushServerPort():
-    # while in a chat the server stays unaware of new port. sent when the chat ends or when idle
-    global pendingServerPort
-    with portLock:
-        port, pendingServerPort = pendingServerPort, None
-    if port is not None:
-        serverChan.send(serverConn, str(port).encode(), "migration")
 
 
 def recordBad(reason):
@@ -226,21 +215,22 @@ def followMigration(oldSock, peerName, sessionID, chan, portData):
 
 
 def migrate():
-    global migrating, lastMigration, pendingServerPort
+    global migrating, lastMigration
     try:
         fresh = newRandomListener()
         port = fresh.getsockname()[1]
         with peerLock:
             p, chan, sessionID, peerName = peer, activeChannel, activeSession, activePeerName
-
+ 
         if p is None:
-            # idle: move the listener and tell server
+            # idle: just move the listener and tell the server
             swapListener(fresh)
             serverChan.send(serverConn, str(port).encode(), "migration")
             print(f"[client] Now listening for peers on port {port}")
         elif handOver(fresh, p, chan, sessionID, peerName, port):
-            with portLock:
-                pendingServerPort = port
+            # the server keeps the directory current at once; it only gives a port out to someone
+            # who asks for a FREE user, so a busy user's endpoint is not revealed
+            serverChan.send(serverConn, str(port).encode(), "migration")
             print(f"[client] Chat with {peerName} moved, now listening on port {port}")
         else:
             closeSocket(fresh)
@@ -252,18 +242,12 @@ def migrate():
             migrating = False
             lastMigration = time.monotonic()
             badTimes.clear()
-        with peerLock:
-            inChat = peer is not None
-        if not inChat:
-            flushServerPort()
 
 
 # ------------------------------------------------------------------
 
 def releaseChat(sessionID):
     # tell the server this chat is over so both users stop being marked busy
-    # a migrated port is sent first
-    flushServerPort()
     try:
         serverChan.send(serverConn, f"/endchat {sessionID}".encode(), "command")
     except OSError:
@@ -314,12 +298,18 @@ def verifyHello(hello, expectedName, expectedSession):
     }
     if not sigCheck(base64.b64decode(hello["signature"]), json.dumps(body, sort_keys=True, separators=(",", ":")).encode(), loadPublicKey(expectedName)):
         raise ValueError("invalid signature")
+
+    print(f"AUTH  {expectedName}: RSA-PSS signature over (name, session, DH public value) verifies, session {expectedSession[:8]}...", flush=True)
+
     return serialization.load_pem_public_key(base64.b64decode(hello["pubDH"]))
 
 
 def makeChannel(myPrivDH, peerPubDH, sessionID, isInitiator, selfName, peerName):
     # the DH secret goes into a SecureChannel, tied to this session ID and these two users
     sharedDH = myPrivDH.exchange(peerPubDH)
+
+    print(f"KEYS  session {sessionID[:8]}...: DH shared secret with {peerName} -> 4 channel keys (HKDF-SHA256, bound to the session ID)", flush=True)
+
     return SecureChannel(sharedDH, sessionID.encode(), sessionID, isInitiator, selfName, peerName)
 
 
@@ -626,6 +616,7 @@ def client():
 
     # everything from here on goes through the secure channel
     serverChan = SecureChannel(sharedDH, str(serverChallenge).encode(), f"server-{serverChallenge}", True, clientName, "server")
+    print(f"KEYS  server: DH shared secret -> 4 channel keys (HKDF-SHA256, salt = the challenge)", flush=True)
 
     # the first message from the server proves it derived the same keys
     try:

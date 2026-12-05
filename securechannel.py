@@ -3,6 +3,7 @@ import hashlib
 import hmac
 import json
 import threading
+import os
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
@@ -15,7 +16,7 @@ def b64(b):
 
 
 def canonical(obj):
-    # The tag is computed over these exact bytes, never over the JSON text as received
+    # The tag is computed over these exact bytes
     return json.dumps(obj, sort_keys=True, separators=(",", ":")).encode()
 
 
@@ -24,7 +25,7 @@ class SecureChannel:
     Protects one connection using only HMAC-SHA256
 
     Each message is one line of JSON:
-      {"type": 0, "session": "...", "sender": "alice", "seq": 5, "payload": "<base64 ciphertext>", "tag": "<base64>"}
+      {"type": 0, "session": "...", "sender": "alice", "seq": 5, "payload": "<ciphertext>", "tag": "<base64>"}
 
       - confidentiality: payload = plaintext XOR keystream, keystream block j = HMAC(encKey, seq || j)
       - integrity: tag = HMAC(macKey, canonical JSON of every field except the tag), which covers
@@ -52,6 +53,8 @@ class SecureChannel:
         ).derive(sharedDH)
 
         encI2R, macI2R, encR2I, macR2I = (okm[i:i + 32] for i in range(0, 128, 32))
+        print(f"ENCRYPT KEYS: {encI2R} and {encR2I}")
+        print(f"INTEGRITY KEYS: {macI2R} and {macR2I}")
         if isInitiator:
             self.sendEnc, self.sendMac, self.recvEnc, self.recvMac = encI2R, macI2R, encR2I, macR2I
         else:
@@ -88,6 +91,8 @@ class SecureChannel:
                 "payload": b64(self.xorStream(self.sendEnc, seq, plaintext)),
             }
             frame["tag"] = b64(hmac.new(self.sendMac, canonical(frame), hashlib.sha256).digest())
+            print(f"SEND  {self.selfName}->{self.peerName} type={msgType} seq={seq}: {plaintext[:30].decode(errors='replace')!r} "
+                   f"encrypted to payload {frame['payload'][:24]}... + HMAC tag {frame['tag'][:10]}...", flush=True)
             sock.sendall(json.dumps(frame).encode() + b"\n")
 
     def recv(self, reader):
@@ -131,5 +136,8 @@ class SecureChannel:
                 raise ValueError("replayed or stale message")
             self.lastGap = seq - self.recvSeq
             self.recvSeq = seq + 1
+
+        print(f"RECV  {self.peerName}->{self.selfName} type={frame['type']} seq={seq}: tag verified, session/sender match, fresh"
+               + (f" ({self.lastGap} skipped)" if self.lastGap else ""), flush=True)
 
         return frame["type"], self.xorStream(self.recvEnc, seq, ciphertext)

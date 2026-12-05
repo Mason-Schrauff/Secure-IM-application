@@ -4,12 +4,10 @@ import base64
 import json
 import random
 import uuid
-from cryptography.hazmat.primitives.asymmetric import rsa
+import os
 from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.serialization import load_pem_public_key
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import dh
-from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric import padding
 from securechannel import SecureChannel
@@ -46,6 +44,7 @@ def handelClient(clientSocket, address):
     nonce = random.getrandbits(128)
 
     clientSocket.sendall(str(nonce).encode())
+    print(f"AUTH  issued a fresh random challenge {str(nonce)[:12]}... to {address[0]}:{address[1]}", flush=True)
 
     # receive client response (name, listenport, DHkey, nonce, signature) and verify signature
 
@@ -78,6 +77,8 @@ def handelClient(clientSocket, address):
         if(sigCheck(clientSigBytes, json.dumps(verifySig, sort_keys=True, separators=(",", ":")).encode(), clientPubKey) == False):
             clientSocket.close()
             return
+
+        print(f"AUTH  {clientName}: challenge matches and RSA-PSS signature verifies -> authenticated", flush=True)
     except (OSError, ValueError, KeyError, TypeError):
         # malformed handshake, unknown user, bad base64
         print("Invalid handshake, closing connection.")
@@ -101,6 +102,8 @@ def handelClient(clientSocket, address):
 
     # everything from here on goes through the secure channel
     chan = SecureChannel(sharedDH, str(nonce).encode(), f"server-{nonce}", False, "server", clientName)
+
+    print(f"KEYS  {clientName}: DH shared secret -> 4 channel keys (HKDF-SHA256, salt = this connection's challenge)", flush=True)
 
     clientInfo = {"name": clientName, "addr": (address[0], int(listenPort)), "partner": None,
                   "session": None, "sock": clientSocket, "chan": chan}
